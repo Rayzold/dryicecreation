@@ -4,7 +4,7 @@ compatibility_date = "2026-11-01"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
-ALLOWED_ORIGINS = "https://rayzold.github.io,http://localhost:3000,https://xioni-voice.ambrosia-preview.pages.dev"
+ALLOWED_ORIGINS = "https://rayzold.github.io,http://localhost:3000,https://xioni-voice.ambrosia-preview.pages.dev,https://dryice-classic.markos-stefanou.workers.dev"
 # Φωνή Madlen (ElevenLabs), προσωρινά στο πλάνο του Μάρκου για το demo (2026-11-27).
 # Το key: npx wrangler secret put ELEVENLABS_API_KEY · χωρίς αυτό το /tts απαντά 503 και η Χιόνη γράφει μόνο.
 TTS_VOICE_ID = "Jv2zcgjn9Qu0uNMKJjb1"
