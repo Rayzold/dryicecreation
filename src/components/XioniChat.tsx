@@ -10,7 +10,7 @@ import { useXioniVoice, type XioniLang } from "./useXioniVoice";
 // NEXT_PUBLIC_XIONI_URL=https://xioni-dryicecreation.<account>.workers.dev
 const URL_ = process.env.NEXT_PUBLIC_XIONI_URL || "";
 
-type Turn = { role: "user" | "assistant"; text: string };
+type Turn = { role: "user" | "assistant"; text: string; sig?: string; local?: boolean };
 type Quote = Record<string, string | number>;
 
 // Κείμενα του widget σε δύο γλώσσες. Ο πελάτης αλλάζει γλώσσα από το EL/EN στην κεφαλίδα.
@@ -148,7 +148,11 @@ export function XioniChat() {
     setBusy(true);
     try {
       // Ο χαιρετισμός είναι μόνο της σελίδας· στο API στέλνουμε από το πρώτο μήνυμα του πελάτη.
-      const history = next.slice(1).slice(-30);
+      // Οι τοπικές απαντήσεις (π.χ. offline) μένουν στην οθόνη και δεν ξαναστέλνονται· οι υπόλοιπες γυρνούν με την υπογραφή τους.
+      const history = next
+        .slice(1)
+        .filter((x) => !x.local)
+        .slice(-30);
       const res = await fetch(`${URL_}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -156,11 +160,12 @@ export function XioniChat() {
       });
       const data = await res.json();
       const reply = String(data.reply || "");
-      setTurns((cur) => [...cur, { role: "assistant", text: reply }]);
+      if (!reply) throw new Error("empty reply");
+      setTurns((cur) => [...cur, { role: "assistant", text: reply, sig: typeof data.sig === "string" ? data.sig : undefined }]);
       if (spoken || voice.voiceOn) voice.speak(reply);
       if (data.quote) setQuote(data.quote);
     } catch {
-      setTurns((cur) => [...cur, { role: "assistant", text: t.offline(business.phones[0].display) }]);
+      setTurns((cur) => [...cur, { role: "assistant", text: t.offline(business.phones[0].display), local: true }]);
     } finally {
       setBusy(false);
     }

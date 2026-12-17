@@ -1,5 +1,5 @@
 // Η Χιόνη του site: Cloudflare Worker που κρατά κρυφό το API key και μιλά με το Claude.
-// POST /chat  { messages: [{ role: "user"|"assistant", text: string }], lang?: "el"|"en" }  ->  { reply, quote? }
+// POST /chat  { messages: [{ role: "user"|"assistant", text: string }], lang?: "el"|"en" }  ->  { reply, sig?, quote? }  (sig = HMAC-SHA256 of reply; send it back with that assistant turn)
 // POST /tts   { text, lang? }  ->  audio/mpeg με τη φωνή Madlen (ElevenLabs), με ημερήσιο όριο χαρακτήρων.
 // Χωρίς ANTHROPIC_API_KEY τρέχει σε demo mode με έτοιμες απαντήσεις, για να φαίνεται το widget.
 
@@ -20,9 +20,13 @@ export interface Env {
   CONTACT_FROM?: string; // e.g. "Dry Ice Creation <site@send.dryicecreation.gr>", domain verified in Resend
   CONTACT_DAILY_PER_IP?: string;
   CONTACT_DAILY_TOTAL?: string;
+  // /chat guard: daily caps (defaults 60 per IP, 1500 total) and the HMAC key that signs Xioni's replies.
+  CHAT_DAILY_PER_IP?: string;
+  CHAT_DAILY_TOTAL?: string;
+  XIONI_SIGNING_KEY?: string; // wrangler secret; while unset, signatures are not verified
 }
 
-type ChatTurn = { role: "user" | "assistant"; text: string };
+type ChatTurn = { role: "user" | "assistant"; text: string; sig?: string };
 type Quote = Record<string, string | number>;
 type Lang = "el" | "en";
 
@@ -122,10 +126,45 @@ function validTurns(raw: unknown): ChatTurn[] | null {
   for (const t of raw) {
     if (!t || (t.role !== "user" && t.role !== "assistant") || typeof t.text !== "string") return null;
     if (t.text.length === 0 || t.text.length > MAX_CHARS) return null;
-    turns.push({ role: t.role, text: t.text });
+    turns.push({ role: t.role, text: t.text, sig: typeof t.sig === "string" ? t.sig : undefined });
   }
-  if (turns[0].role !== "user" || turns[turns.length - 1].role !== "user") return null;
+  // A leading assistant turn is the page greeting (or what is left of a trimmed history): the server ignores it.
+  if (turns[0].role === "assistant") turns.shift();
+  if (turns.length === 0 || turns[0].role !== "user" || turns[turns.length - 1].role !== "user") return null;
   return turns;
+}
+
+// --- Signed assistant turns: a visitor cannot invent Xioni's past replies ---
+let warnedNoKey = false;
+
+async function hmacKey(secret: string, usage: "sign" | "verify"): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [usage]);
+}
+
+async function signReply(reply: string, env: Env): Promise<string | undefined> {
+  if (!env.XIONI_SIGNING_KEY) return undefined;
+  const mac = await crypto.subtle.sign("HMAC", await hmacKey(env.XIONI_SIGNING_KEY, "sign"), new TextEncoder().encode(reply));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// True when every assistant turn carries a valid signature. Skipped (with one warning) while the key is unset.
+async function assistantTurnsSigned(turns: ChatTurn[], env: Env): Promise<boolean> {
+  if (!env.XIONI_SIGNING_KEY) {
+    if (!warnedNoKey) {
+      warnedNoKey = true;
+      console.warn("xioni: XIONI_SIGNING_KEY is not set, assistant turns are not verified");
+    }
+    return true;
+  }
+  const key = await hmacKey(env.XIONI_SIGNING_KEY, "verify");
+  for (const t of turns) {
+    if (t.role !== "assistant") continue;
+    if (!t.sig || !/^[0-9a-f]{64}$/.test(t.sig)) return false;
+    const mac = new Uint8Array(t.sig.match(/../g)!.map((h) => parseInt(h, 16)));
+    // subtle.verify compares in constant time
+    if (!(await crypto.subtle.verify("HMAC", key, mac, new TextEncoder().encode(t.text)))) return false;
+  }
+  return true;
 }
 
 function runTool(name: string, input: unknown): { content: string; quote?: Quote } {
@@ -312,6 +351,25 @@ async function allowSend(request: Request, env: Env): Promise<boolean> {
   return true;
 }
 
+// Daily caps for /chat, same pattern as allowSend but separate keys. Fails open only if KV is missing.
+async function allowChat(request: Request, env: Env): Promise<boolean> {
+  const kv = env.XIONI_TTS;
+  if (!kv) return true;
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const ipKey = `chat:${day}:${(await sha256(ip)).slice(0, 16)}`;
+  const allKey = `chat:${day}:all`;
+  const [ipUsed, allUsed] = await Promise.all([kv.get(ipKey), kv.get(allKey)]);
+  const perIp = Number(env.CHAT_DAILY_PER_IP || "60");
+  const total = Number(env.CHAT_DAILY_TOTAL || "1500");
+  if (Number(ipUsed || 0) >= perIp || Number(allUsed || 0) >= total) return false;
+  await Promise.all([
+    kv.put(ipKey, String(Number(ipUsed || 0) + 1), { expirationTtl: 2 * DAY }),
+    kv.put(allKey, String(Number(allUsed || 0) + 1), { expirationTtl: 2 * DAY }),
+  ]);
+  return true;
+}
+
 async function sendMail(env: Env, subject: string, rows: [string, string][], replyTo?: string): Promise<boolean> {
   const text = rows.map(([k, v]) => `${k}: ${v || "-"}`).join("\n");
   const html =
@@ -384,6 +442,10 @@ export default {
     if (request.method === "POST" && url.pathname === "/contact") return contact(request, env, headers);
     if (request.method !== "POST" || url.pathname !== "/chat") return json({ error: "not found" }, 404, headers);
 
+    // Only from our sites: not perfect (Origin can be forged by a script), so the caps and signatures below back it up.
+    const origin = request.headers.get("Origin");
+    if (!origin || !env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).includes(origin)) return json({ error: "forbidden" }, 403, headers);
+
     let body: { messages?: unknown; lang?: unknown };
     try {
       body = await request.json();
@@ -394,16 +456,27 @@ export default {
     if (!turns) return json({ error: "bad messages" }, 400, headers);
     const lang: Lang = body.lang === "en" ? "en" : "el";
 
-    if (!env.ANTHROPIC_API_KEY) return json({ ...demoReply(turns, lang), mode: "demo" }, 200, headers);
+    if (!(await assistantTurnsSigned(turns, env))) return json({ error: "bad messages" }, 400, headers);
+
+    if (!env.ANTHROPIC_API_KEY) {
+      const demo = demoReply(turns, lang);
+      return json({ ...demo, sig: await signReply(demo.reply, env), mode: "demo" }, 200, headers);
+    }
+
+    if (!(await allowChat(request, env))) {
+      const reply = FALLBACK[lang].phone;
+      return json({ reply, sig: await signReply(reply, env), error: true }, 429, headers);
+    }
 
     try {
       const out = await chat(turns, lang, env);
       if (out.quote && !out.quote.sent) out.quote.sent = (await sendQuote(request, env, out.quote)) ? "yes" : "no";
-      return json({ ...out, mode: "ai" }, 200, headers);
+      return json({ ...out, sig: await signReply(out.reply, env), mode: "ai" }, 200, headers);
     } catch (error) {
       const status = error instanceof Anthropic.RateLimitError ? 429 : 502;
       console.error("xioni", error instanceof Anthropic.APIError ? `${error.status} ${error.message}` : error);
-      return json({ reply: FALLBACK[lang].error, error: true }, status, headers);
+      const reply = FALLBACK[lang].error;
+      return json({ reply, sig: await signReply(reply, env), error: true }, status, headers);
     }
   },
 };

@@ -9,6 +9,9 @@ ALLOWED_ORIGINS = "https://rayzold.github.io,http://localhost:3000,https://xioni
 # Το key: npx wrangler secret put ELEVENLABS_API_KEY · χωρίς αυτό το /tts απαντά 503 και η Χιόνη γράφει μόνο.
 TTS_VOICE_ID = "Jv2zcgjn9Qu0uNMKJjb1"
 TTS_DAILY_CHARS = "1000"
+# /chat daily caps (defaults shown). Signing key: npx wrangler secret put XIONI_SIGNING_KEY (any long random string).
+# CHAT_DAILY_PER_IP = "60"
+# CHAT_DAILY_TOTAL = "1500"
 # MODEL = "claude-haiku-5-5"   # φθηνότερη επιλογή· προεπιλογή claude-opus-5-5 με effort low
 
 # Το key ΔΕΝ μπαίνει εδώ: npx wrangler secret put ANTHROPIC_API_KEY
