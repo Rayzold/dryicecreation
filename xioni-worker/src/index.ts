@@ -349,6 +349,8 @@ async function contact(request: Request, env: Env, headers: Record<string, strin
   }
   if (clean(body.website, 200)) return json({ ok: true }, 200, headers); // honeypot: pretend success
   const c = Object.fromEntries(Object.entries(LIMITS).map(([k, max]) => [k, clean(body[k], max)])) as Contact;
+  // Single-line fields must not carry line breaks into the subject line.
+  for (const k of ["name", "company", "email", "phone", "page"] as const) c[k] = c[k].replace(/[\r\n]+/g, " ");
   if (!c.name || !c.message || !EMAIL_RE.test(c.email) || body.consent !== true) return json({ error: "invalid" }, 400, headers);
   if (!mailOn(env)) return json({ error: "mail off" }, 503, headers);
   if (!(await allowSend(request, env))) return json({ error: "limit" }, 429, headers);
