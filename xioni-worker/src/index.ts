@@ -14,6 +14,12 @@ export interface Env {
   TTS_VOICE_ID?: string;
   TTS_DAILY_CHARS?: string;
   XIONI_TTS?: KVNamespace;
+  // Contact mail (POST /contact and Xioni quote requests). Mail is off until all three are set.
+  RESEND_API_KEY?: string;
+  CONTACT_TO?: string; // e.g. info@dryicecreation.gr (preview: a test inbox)
+  CONTACT_FROM?: string; // e.g. "Dry Ice Creation <site@send.dryicecreation.gr>", domain verified in Resend
+  CONTACT_DAILY_PER_IP?: string;
+  CONTACT_DAILY_TOTAL?: string;
 }
 
 type ChatTurn = { role: "user" | "assistant"; text: string };
@@ -269,12 +275,111 @@ async function tts(request: Request, env: Env, headers: Record<string, string>):
   return audio(mp3, headers, false);
 }
 
+// ---- Contact mail -------------------------------------------------------
+
+type Contact = { name: string; company: string; email: string; phone: string; message: string; page: string };
+const LIMITS: Record<keyof Contact, number> = { name: 120, company: 160, email: 160, phone: 40, message: 4000, page: 300 };
+const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]{2,}$/;
+
+function clean(v: unknown, max: number): string {
+  return typeof v === "string" ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim().slice(0, max) : "";
+}
+
+function escapeHtml(t: string): string {
+  return t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+}
+
+function mailOn(env: Env): boolean {
+  return Boolean(env.RESEND_API_KEY && env.CONTACT_TO && env.CONTACT_FROM);
+}
+
+// Per-IP and global daily caps, so a bot cannot flood the inbox. Fails open only if KV is missing.
+async function allowSend(request: Request, env: Env): Promise<boolean> {
+  const kv = env.XIONI_TTS;
+  if (!kv) return true;
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const ipKey = `rl:${day}:${(await sha256(ip)).slice(0, 16)}`;
+  const allKey = `rl:${day}:all`;
+  const [ipUsed, allUsed] = await Promise.all([kv.get(ipKey), kv.get(allKey)]);
+  const perIp = Number(env.CONTACT_DAILY_PER_IP || "5");
+  const total = Number(env.CONTACT_DAILY_TOTAL || "100");
+  if (Number(ipUsed || 0) >= perIp || Number(allUsed || 0) >= total) return false;
+  await Promise.all([
+    kv.put(ipKey, String(Number(ipUsed || 0) + 1), { expirationTtl: 2 * DAY }),
+    kv.put(allKey, String(Number(allUsed || 0) + 1), { expirationTtl: 2 * DAY }),
+  ]);
+  return true;
+}
+
+async function sendMail(env: Env, subject: string, rows: [string, string][], replyTo?: string): Promise<boolean> {
+  const text = rows.map(([k, v]) => `${k}: ${v || "-"}`).join("\n");
+  const html =
+    "<table style=\"font:14px Arial,sans-serif;border-collapse:collapse\">" +
+    rows
+      .map(([k, v]) => `<tr><td style="padding:4px 12px 4px 0;color:#666;vertical-align:top">${escapeHtml(k)}</td><td style="padding:4px 0;white-space:pre-wrap">${escapeHtml(v || "-")}</td></tr>`)
+      .join("") +
+    "</table>";
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: env.CONTACT_FROM,
+      to: env.CONTACT_TO!.split(",").map((s) => s.trim()),
+      subject,
+      text,
+      html,
+      ...(replyTo && EMAIL_RE.test(replyTo) ? { reply_to: replyTo } : {}),
+    }),
+  });
+  if (!res.ok) console.error("mail", res.status, (await res.text()).slice(0, 300));
+  return res.ok;
+}
+
+// POST /contact {name, company, email, phone, message, consent, page, website}
+// "website" is a honeypot: real visitors never see it, bots fill it.
+async function contact(request: Request, env: Env, headers: Record<string, string>): Promise<Response> {
+  const origin = request.headers.get("Origin");
+  if (!origin || !env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).includes(origin)) return json({ error: "forbidden" }, 403, headers);
+  let body: Record<string, unknown>;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "bad json" }, 400, headers);
+  }
+  if (clean(body.website, 200)) return json({ ok: true }, 200, headers); // honeypot: pretend success
+  const c = Object.fromEntries(Object.entries(LIMITS).map(([k, max]) => [k, clean(body[k], max)])) as Contact;
+  if (!c.name || !c.message || !EMAIL_RE.test(c.email) || body.consent !== true) return json({ error: "invalid" }, 400, headers);
+  if (!mailOn(env)) return json({ error: "mail off" }, 503, headers);
+  if (!(await allowSend(request, env))) return json({ error: "limit" }, 429, headers);
+  const ok = await sendMail(
+    env,
+    `Μήνυμα από το site: ${c.name}${c.company ? " (" + c.company + ")" : ""}`,
+    [["Όνομα", c.name], ["Εταιρεία", c.company], ["Email", c.email], ["Τηλέφωνο", c.phone], ["Μήνυμα", c.message], ["Σελίδα", c.page]],
+    c.email,
+  );
+  return ok ? json({ ok: true }, 200, headers) : json({ error: "send failed" }, 502, headers);
+}
+
+// Mails a quote request that Xioni created in a live chat. Returns whether it went out.
+async function sendQuote(request: Request, env: Env, quote: Quote): Promise<boolean> {
+  if (!mailOn(env) || !(await allowSend(request, env))) return false;
+  const q = (k: string) => clean(String(quote[k] ?? ""), 400);
+  return sendMail(
+    env,
+    `Αίτημα από τη Χιόνη ${q("ref")}: ${q("kg")} kg ${q("form")}, ${q("name")}`,
+    [["Κωδικός", q("ref")], ["Όνομα", q("name")], ["Τηλέφωνο", q("phone")], ["Email", q("email")], ["Μορφή", q("form")], ["Κιλά", q("kg")], ["Ημερομηνία", q("date")], ["Περιοχή", q("area")], ["Χρήση", q("use")], ["Σημειώσεις", q("notes")]],
+    q("email"),
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const headers = cors(request.headers.get("Origin"), env);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/tts") return tts(request, env, headers);
+    if (request.method === "POST" && url.pathname === "/contact") return contact(request, env, headers);
     if (request.method !== "POST" || url.pathname !== "/chat") return json({ error: "not found" }, 404, headers);
 
     let body: { messages?: unknown; lang?: unknown };
@@ -290,7 +395,9 @@ export default {
     if (!env.ANTHROPIC_API_KEY) return json({ ...demoReply(turns, lang), mode: "demo" }, 200, headers);
 
     try {
-      return json({ ...(await chat(turns, lang, env)), mode: "ai" }, 200, headers);
+      const out = await chat(turns, lang, env);
+      if (out.quote && !out.quote.sent) out.quote.sent = (await sendQuote(request, env, out.quote)) ? "yes" : "no";
+      return json({ ...out, mode: "ai" }, 200, headers);
     } catch (error) {
       const status = error instanceof Anthropic.RateLimitError ? 429 : 502;
       console.error("xioni", error instanceof Anthropic.APIError ? `${error.status} ${error.message}` : error);
