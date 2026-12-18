@@ -25,7 +25,7 @@ export const business = {
     encodeURIComponent("Dry Ice Creation, Αγίας Άννης 8, Ταύρος 177 78"),
   hours: [
     { days: "Δευτέρα – Παρασκευή", time: "08:30 – 17:00", schema: "Mo-Fr 08:30-17:00" },
-    { days: "Σάββατο", time: "09:30 – 14:30", schema: "Sa 09:30-14:30" },
+    { days: "Σάββατο", time: "10:00 – 14:00", schema: "Sa 10:00-14:00" },
   ],
   app: "https://play.google.com/store/apps/details?id=com.app.dryicecreationr",
   social: [
